@@ -116,7 +116,13 @@ const float LED_FLOOR      = 0.18f;     // perceived brightness for very soft pa
 const float LED_IDLE       = 0.10f;     // between tracks and in silence
 const float LED_GAMMA      = 2.2f;
 const float LED_ATTACK_MS  = 10.0f;
-const float LED_RELEASE_MS = 200.0f;
+const float LED_RELEASE_MS = 120.0f;    // how fast the lights drop after a beat (lower = punchier)
+// Auto-range: the lights follow the music relative to its recent average loudness,
+// so loud songs pulse as clearly as quiet ones.
+const float LED_ADAPT      = 0.8f;      // 0 = fixed range (old behaviour), 1 = fully auto-ranged
+const float LED_AVG_MS     = 2500.0f;   // how long the "recent average" looks back
+const float LED_BELOW_DB   = 10.0f;     // this far under the average = dimmest
+const float LED_ABOVE_DB   = 6.0f;      // this far over the average = brightest
 const int   LED_FRAME_MS   = 10;
 const int   LED_SWAP_MS    = 2400;      // how long red and green take to trade places
 
@@ -174,11 +180,16 @@ int reqSteps = 0;     // net dial clicks
 int reqCallins = 0;   // call-in button presses
 // The most recent kind of input wins.
 
+uint32_t lastPressAt = 0;
+const uint32_t PRESS_GUARD_MS = 1500;   // dial clicks this soon after a press are ignored
+
 static void requestSteps(int s) {
+  if (lastPressAt && millis() - lastPressAt < PRESS_GUARD_MS) return;   // a bumped dial doesn't cancel the call-in
   portENTER_CRITICAL(&reqMux); reqCallins = 0; reqSteps += s; portEXIT_CRITICAL(&reqMux);
 }
 static void requestCallin() {
-  portENTER_CRITICAL(&reqMux); reqSteps = 0; reqCallins++; portEXIT_CRITICAL(&reqMux);
+  lastPressAt = millis(); if (!lastPressAt) lastPressAt = 1;
+  portENTER_CRITICAL(&reqMux); reqSteps = 0; reqCallins = 1; portEXIT_CRITICAL(&reqMux);   // extra presses don't skip call-ins
 }
 static bool hasRequest() {
   portENTER_CRITICAL(&reqMux); bool r = reqSteps != 0 || reqCallins > 0; portEXIT_CRITICAL(&reqMux);
@@ -364,10 +375,23 @@ static int nextCallin() {
   int S = numSongs(), C = numCallins();
   if (C == 0) return -1;
   if (cbagPos >= (int)cbag.size()) {
-    cbag.clear();
-    for (int j = 0; j < C; j++) cbag.push_back(S + j);
-    shuffleVec(cbag);
-    if (C > 1 && cbag[0] == lastBtnCallin) std::swap(cbag[0], cbag[1 + esp_random() % (C - 1)]);
+    // New round. The call-ins heard most recently (the last half of the old round) can't
+    // come up in the first half of the new one, so nothing repeats soon after it played.
+    std::vector<uint16_t> old = cbag;
+    int g = C / 2;
+    std::vector<bool> recent(C, false);
+    if ((int)old.size() == C)
+      for (int i = C - g; i < C; i++) recent[old[i] - S] = true;
+    else if (isCallinId(lastBtnCallin))
+      recent[lastBtnCallin - S] = true;          // no saved round: at least avoid the last one
+    std::vector<uint16_t> fresh, rest;
+    for (int j = 0; j < C; j++) (recent[j] ? rest : fresh).push_back(S + j);
+    shuffleVec(fresh);
+    int front = std::min(g, (int)fresh.size());
+    cbag.assign(fresh.begin(), fresh.begin() + front);
+    rest.insert(rest.end(), fresh.begin() + front, fresh.end());
+    shuffleVec(rest);
+    cbag.insert(cbag.end(), rest.begin(), rest.end());
     cbagPos = 0;
   }
   int id = cbag[cbagPos++];
@@ -574,12 +598,13 @@ static void beginTransition() {
 static void chooseNext() {
   int s, c;
   takeRequest(s, c);
-  for (int attempt = 0; attempt < 5; attempt++) {
+  for (int attempt = 0; attempt < 5 + numCallins(); attempt++) {
     int target = -1; uint32_t pos = 0; bool isBtn = false;
-    if (attempt == 0 && c > 0 && numCallins() > 0) {
-      // Call-in button: remember the song we interrupted (unless already in a button call-in)
-      if (!curIsBtn && curId >= 0) { resumeId = curId; resumePos = curStopPos; }
-      for (int i = 0; i < c; i++) target = nextCallin();
+    if (c > 0 && numCallins() > 0 && attempt < numCallins()) {
+      // Call-in button: remember the song we interrupted (unless already in a button call-in).
+      // If a call-in file won't open, the next attempt tries another call-in, not a song.
+      if (attempt == 0 && !curIsBtn && curId >= 0) { resumeId = curId; resumePos = curStopPos; }
+      target = nextCallin();
       isBtn = true;
       songsSinceCallin = 0;   // the shuffle's next call-in waits a full gap after this one
     } else if (attempt == 0 && s != 0) {
@@ -788,7 +813,7 @@ static void pollButton() {
   if (r != btnLast) { btnLast = r; btnChangedAt = millis(); }
   if (millis() - btnChangedAt > 25 && r != btnStable) {
     btnStable = r;
-    if (btnStable == LOW && numCallins() > 0) requestCallin();
+    if (btnStable == LOW && numCallins() > 0) { coasting = false; requestCallin(); }
   }
 }
 
@@ -853,8 +878,15 @@ static void updateLeds() {
   float target;
   if (db < LED_SILENCE_DB) target = LED_IDLE;
   else {
-    float n = (db - LED_QUIET_DB) / (0.0f - LED_QUIET_DB);
-    n = n < 0 ? 0 : (n > 1 ? 1 : n);
+    float fixed = (db - LED_QUIET_DB) / (0.0f - LED_QUIET_DB);
+    fixed = fixed < 0 ? 0 : (fixed > 1 ? 1 : fixed);
+    // Recent average, followed only while a track plays (static doesn't skew it)
+    static float avgDb = -20.0f;
+    static const float avgK = 1.0f - expf(-LED_FRAME_MS / LED_AVG_MS);
+    if (gPhase == PLAYING) avgDb += (db - avgDb) * avgK;
+    float rel = (db - (avgDb - LED_BELOW_DB)) / (LED_BELOW_DB + LED_ABOVE_DB);
+    rel = rel < 0 ? 0 : (rel > 1 ? 1 : rel);
+    float n = LED_ADAPT * rel + (1.0f - LED_ADAPT) * fixed;
     target = LED_FLOOR + (1.0f - LED_FLOOR) * n;
   }
   static const float attack  = 1.0f - expf(-LED_FRAME_MS / LED_ATTACK_MS);
